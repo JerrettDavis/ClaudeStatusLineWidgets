@@ -1,3 +1,9 @@
+## [1.6.2](https://github.com/JerrettDavis/ClaudeStatusLineWidgets/compare/v1.6.1...v1.6.2) (2026-12-17)
+
+### Bug Fixes
+
+* **headroom:** send the proxy token on /stats and back off after a 401 ([#83](https://github.com/JerrettDavis/ClaudeStatusLineWidgets/issues/83)) ([fb88324](https://github.com/JerrettDavis/ClaudeStatusLineWidgets/commit/fb88324d4cebaea9f68dd382b08395606a0ee4e1))
+
 ## [1.6.1](https://github.com/JerrettDavis/ClaudeStatusLineWidgets/compare/v1.6.0...v1.6.1) (2026-10-07)
 
 

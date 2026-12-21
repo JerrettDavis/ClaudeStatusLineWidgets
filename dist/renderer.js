@@ -292,6 +292,7 @@ var CostWidget = class {
   }
   render(_item, ctx) {
     if (ctx.isPreview) return "$0.45";
+    if (ctx.provider === "codex" && !ctx.payload.cost?.total_cost_usd) return null;
     const tokens = formatCost(ctx.payload.cost?.total_cost_usd);
     return tokens ? tokensToAnsi(tokens) : null;
   }
