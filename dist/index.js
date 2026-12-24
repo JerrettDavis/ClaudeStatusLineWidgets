@@ -49,6 +49,27 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 ));
 
 // src/config/schema.ts
+function isProvider(value) {
+  return typeof value === "string" && PROVIDERS.includes(value);
+}
+function resolveSettings(settings, provider) {
+  const override = settings.providers?.[provider];
+  if (!override) return settings;
+  return {
+    ...settings,
+    lines: override.lines ?? settings.lines,
+    defaultSeparator: override.defaultSeparator ?? settings.defaultSeparator,
+    minimalistMode: override.minimalistMode ?? settings.minimalistMode
+  };
+}
+function withProviderLayout(settings, provider, layout) {
+  const providers = { ...settings.providers };
+  if (layout) providers[provider] = layout;
+  else delete providers[provider];
+  const next = { ...settings, providers };
+  if (Object.keys(providers).length === 0) delete next.providers;
+  return next;
+}
 function wid(type, extra) {
   return { id: String(_nextId++), type, ...extra };
 }
@@ -72,12 +93,9 @@ function createDefaultSettings() {
 function generateId() {
   return Math.random().toString(36).slice(2, 10);
 }
-function validateSettings(raw) {
-  if (!raw || typeof raw !== "object") return createDefaultSettings();
-  const obj = raw;
-  if (!Array.isArray(obj.lines)) return createDefaultSettings();
+function parseLines(rawLines) {
   const lines = [];
-  for (const line of obj.lines) {
+  for (const line of rawLines) {
     if (!Array.isArray(line)) continue;
     const items = [];
     for (const item of line) {
@@ -97,12 +115,35 @@ function validateSettings(raw) {
     }
     lines.push(items);
   }
-  return {
+  return lines;
+}
+function parseProviders(raw) {
+  if (!isRecord(raw)) return void 0;
+  const providers = {};
+  for (const provider of PROVIDERS) {
+    const entry = raw[provider];
+    if (!isRecord(entry)) continue;
+    providers[provider] = {
+      lines: Array.isArray(entry.lines) ? parseLines(entry.lines) : void 0,
+      defaultSeparator: typeof entry.defaultSeparator === "string" ? entry.defaultSeparator : void 0,
+      minimalistMode: typeof entry.minimalistMode === "boolean" ? entry.minimalistMode : void 0
+    };
+  }
+  return Object.keys(providers).length > 0 ? providers : void 0;
+}
+function validateSettings(raw) {
+  if (!raw || typeof raw !== "object") return createDefaultSettings();
+  const obj = raw;
+  if (!Array.isArray(obj.lines)) return createDefaultSettings();
+  const settings = {
     version: typeof obj.version === "number" ? obj.version : CURRENT_VERSION,
-    lines,
+    lines: parseLines(obj.lines),
     defaultSeparator: typeof obj.defaultSeparator === "string" ? obj.defaultSeparator : void 0,
     minimalistMode: typeof obj.minimalistMode === "boolean" ? obj.minimalistMode : void 0
   };
+  const providers = parseProviders(obj.providers);
+  if (providers) settings.providers = providers;
+  return settings;
 }
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -116,11 +157,12 @@ function sanitizeOptions(value) {
   }
   return options;
 }
-var CURRENT_VERSION, _nextId, DEFAULT_SETTINGS;
+var CURRENT_VERSION, PROVIDERS, _nextId, DEFAULT_SETTINGS;
 var init_schema = __esm({
   "src/config/schema.ts"() {
     "use strict";
     CURRENT_VERSION = 2;
+    PROVIDERS = ["claude", "codex"];
     _nextId = 1;
     DEFAULT_SETTINGS = createDefaultSettings();
   }
@@ -154,6 +196,22 @@ function saveSettings(settings) {
   const dir = dirname4(configPath);
   mkdirSync4(dir, { recursive: true });
   writeFileSync4(configPath, JSON.stringify(settings, null, 2), "utf-8");
+}
+function loadSettingsFor(provider) {
+  const settings = loadSettings();
+  return provider ? resolveSettings(settings, provider) : settings;
+}
+function saveSettingsFor(edited, provider) {
+  if (!provider) {
+    const onDisk = loadSettings();
+    saveSettings({ ...edited, providers: onDisk.providers });
+    return;
+  }
+  saveSettings(withProviderLayout(loadSettings(), provider, {
+    lines: edited.lines,
+    defaultSeparator: edited.defaultSeparator,
+    minimalistMode: edited.minimalistMode
+  }));
 }
 function migrateSettings(raw) {
   return validateSettings({ ...raw, version: CURRENT_VERSION });
@@ -501,6 +559,7 @@ var init_CostWidget = __esm({
       }
       render(_item, ctx) {
         if (ctx.isPreview) return "$0.45";
+        if (ctx.provider === "codex" && !ctx.payload.cost?.total_cost_usd) return null;
         const tokens = formatCost(ctx.payload.cost?.total_cost_usd);
         return tokens ? tokensToAnsi(tokens) : null;
       }
@@ -2380,6 +2439,292 @@ var init_loader2 = __esm({
   }
 });
 
+// src/codex-session.ts
+import { closeSync as closeSync4, openSync as openSync4, readFileSync as readFileSync8, readSync as readSync4, readdirSync as readdirSync3, statSync as statSync4, fstatSync as fstatSync4 } from "fs";
+import { join as join8 } from "path";
+import { homedir as homedir7 } from "os";
+function isRecord3(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function readTail(path) {
+  let fd = null;
+  try {
+    fd = openSync4(path, "r");
+    const size = fstatSync4(fd).size;
+    const length = Math.min(size, TAIL_BYTES);
+    const buf = Buffer.alloc(length);
+    readSync4(fd, buf, 0, length, size - length);
+    const lines = buf.toString("utf8").split("\n");
+    if (size > length) lines.shift();
+    return lines;
+  } catch {
+    return [];
+  } finally {
+    if (fd !== null) closeSync4(fd);
+  }
+}
+function recentRollouts(home = codexHome(), limit = 12) {
+  const sessions = join8(home, "sessions");
+  const sorted = (dir) => {
+    try {
+      return readdirSync3(dir).sort().reverse();
+    } catch {
+      return [];
+    }
+  };
+  const out = [];
+  let days = 0;
+  outer: for (const y of sorted(sessions)) {
+    for (const m of sorted(join8(sessions, y))) {
+      for (const d of sorted(join8(sessions, y, m))) {
+        const dir = join8(sessions, y, m, d);
+        for (const name of sorted(dir)) {
+          if (!name.startsWith("rollout-") || !name.endsWith(".jsonl")) continue;
+          const path = join8(dir, name);
+          try {
+            out.push({ path, mtimeMs: statSync4(path).mtimeMs });
+          } catch {
+          }
+        }
+        if (++days >= 3 || out.length >= limit * 4) break outer;
+      }
+    }
+  }
+  return out.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, limit);
+}
+function scan(lines) {
+  const snap = { tokenCount: null, turnContext: null };
+  for (let i = lines.length - 1; i >= 0 && !(snap.tokenCount && snap.turnContext); i--) {
+    const line = lines[i];
+    if (!snap.tokenCount && line.includes('"token_count"')) {
+      try {
+        const rec = JSON.parse(line);
+        if (rec?.payload?.type === "token_count" && isRecord3(rec.payload)) snap.tokenCount = rec.payload;
+      } catch {
+      }
+    } else if (!snap.turnContext && line.includes('"turn_context"')) {
+      try {
+        const rec = JSON.parse(line);
+        if (rec?.type === "turn_context" && isRecord3(rec.payload)) snap.turnContext = rec.payload;
+      } catch {
+      }
+    }
+  }
+  return snap;
+}
+function configValue(home, key) {
+  try {
+    const top = readFileSync8(join8(home, "config.toml"), "utf8").split(/\r?\n/);
+    for (const line of top) {
+      if (/^\s*\[/.test(line)) break;
+      const m = new RegExp(`^\\s*${key}\\s*=\\s*"([^"]*)"`).exec(line);
+      if (m) return m[1];
+    }
+  } catch {
+  }
+  return void 0;
+}
+function buildCodexPayload(since, home = codexHome(), cwd2 = process.cwd()) {
+  const rollouts = recentRollouts(home);
+  const active = rollouts.find((r) => r.mtimeMs >= since) ?? null;
+  let snap = active ? scan(readTail(active.path)) : { tokenCount: null, turnContext: null };
+  let rateLimits = isRecord3(snap.tokenCount?.rate_limits) ? snap.tokenCount.rate_limits : null;
+  if (!rateLimits) {
+    for (const r of rollouts) {
+      const older = scan(readTail(r.path)).tokenCount;
+      if (isRecord3(older?.rate_limits)) {
+        rateLimits = older.rate_limits;
+        break;
+      }
+    }
+  }
+  const info = isRecord3(snap.tokenCount?.info) ? snap.tokenCount.info : null;
+  const total = isRecord3(info?.total_token_usage) ? info.total_token_usage : null;
+  const last = isRecord3(info?.last_token_usage) ? info.last_token_usage : null;
+  const windowSize = num2(info?.model_context_window);
+  const lastTotal = num2(last?.total_tokens);
+  const ctx = snap.turnContext;
+  const mode = isRecord3(ctx?.collaboration_mode) ? ctx.collaboration_mode : null;
+  const settings = isRecord3(mode?.settings) ? mode.settings : null;
+  const model = typeof ctx?.model === "string" ? ctx.model : configValue(home, "model");
+  const effort = typeof settings?.reasoning_effort === "string" ? settings.reasoning_effort : ctx?.effort ?? configValue(home, "model_reasoning_effort");
+  return {
+    schema_version: 1,
+    cwd: typeof ctx?.cwd === "string" ? ctx.cwd : cwd2,
+    model: model ? { id: model, display_name: model } : void 0,
+    effort: typeof effort === "string" ? { level: effort } : void 0,
+    context_window: {
+      used_percentage: windowSize && lastTotal !== null ? Math.min(100, Math.round(lastTotal / windowSize * 100)) : null,
+      context_window_size: windowSize ?? void 0,
+      total_input_tokens: num2(total?.input_tokens) ?? void 0,
+      total_output_tokens: num2(total?.output_tokens) ?? void 0,
+      cache_read_input_tokens: num2(total?.cached_input_tokens) ?? void 0
+    },
+    rate_limits: rateLimits ?? void 0,
+    runtime: { state: active ? "active" : "idle" }
+  };
+}
+var TAIL_BYTES, codexHome, num2;
+var init_codex_session = __esm({
+  "src/codex-session.ts"() {
+    "use strict";
+    TAIL_BYTES = 512 * 1024;
+    codexHome = () => process.env.CODEX_HOME ?? join8(homedir7(), ".codex");
+    num2 = (v) => typeof v === "number" && Number.isFinite(v) ? v : null;
+  }
+});
+
+// src/codex-host.ts
+var codex_host_exports = {};
+__export(codex_host_exports, {
+  clipLine: () => clipLine,
+  runCodexHost: () => runCodexHost
+});
+import { spawn as spawnProcess } from "child_process";
+import { createRequire as makeRequire } from "module";
+import { homedir as homedir8 } from "os";
+import { join as join9 } from "path";
+import { fileURLToPath as fileURLToPath4 } from "url";
+function clipLine(line, width) {
+  let visible = 0;
+  let out = "";
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === ESC2) {
+      const m = /^\x1b\[[0-9;?]*[ -/]*[@-~]|^\x1b\][^\x07]*\x07/.exec(line.slice(i));
+      if (m) {
+        out += m[0];
+        i += m[0].length - 1;
+        continue;
+      }
+    }
+    if (visible >= width) break;
+    out += line[i];
+    visible++;
+  }
+  return out + `${ESC2}[0m`;
+}
+function renderFooter(payload) {
+  return new Promise((resolve3) => {
+    const entry = fileURLToPath4(import.meta.url);
+    const child = spawnProcess(process.execPath, [entry, "--provider", "codex"], {
+      stdio: ["pipe", "pipe", "ignore"],
+      windowsHide: true
+    });
+    let out = "";
+    const timer = setTimeout(() => child.kill(), 5e3);
+    child.stdout.on("data", (d) => out += d);
+    child.on("close", () => {
+      clearTimeout(timer);
+      resolve3(out.split(/\r?\n/).filter((l) => stripAnsi(l).trim() !== "").slice(0, MAX_ROWS));
+    });
+    child.on("error", () => resolve3([]));
+    child.stdin.on("error", () => {
+    });
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
+function loadPty() {
+  try {
+    const dir = join9(process.env.CCFOOTER_CONFIG_DIR ?? join9(homedir8(), ".config", "claude-statusline-widgets"), "pty");
+    return makeRequire(join9(dir, "package.json"))("node-pty");
+  } catch {
+    return null;
+  }
+}
+async function runCodexHost(command) {
+  if (command.length === 0) {
+    process.stderr.write("[ccfooter-config] no codex command given\n");
+    return 1;
+  }
+  const pty = loadPty();
+  if (!pty) {
+    process.stderr.write("[ccfooter-config] node-pty is not installed (run `ccfooter-config codex install`); running codex without a status line.\n");
+    return await new Promise((resolve3) => {
+      const child = spawnProcess(command[0], command.slice(1), { stdio: "inherit" });
+      child.on("exit", (code) => resolve3(code ?? 1));
+    });
+  }
+  const out = process.stdout;
+  const startedAt = Date.now();
+  let footer = [];
+  let firstDone = false;
+  const startRows = out.rows || 24;
+  const layoutRows = loadSettingsFor("codex").lines.filter((l) => l.some((w) => w.type !== "separator")).length;
+  const reserved = startRows >= 14 ? Math.min(MAX_ROWS, Math.max(1, layoutRows)) : 0;
+  let stopped = false;
+  const size = () => ({ cols: out.columns || 80, rows: out.rows || 24 });
+  const term = pty.spawn(command[0], command.slice(1), {
+    name: process.env.TERM || "xterm-256color",
+    cols: size().cols,
+    rows: size().rows - reserved,
+    cwd: process.cwd(),
+    env: process.env
+  });
+  const draw = () => {
+    if (stopped || !firstDone) return;
+    const { cols, rows } = size();
+    let buf = `${ESC2}7`;
+    buf += reserved > 0 ? `${ESC2}[1;${rows - reserved}r` : `${ESC2}[r`;
+    for (let i = 0; i < reserved; i++) {
+      buf += `${ESC2}[${rows - reserved + 1 + i};1H${ESC2}[2K${clipLine(footer[i] ?? "", cols)}`;
+    }
+    out.write(buf + `${ESC2}8`);
+  };
+  let refreshing = false;
+  const refresh = async () => {
+    if (refreshing || stopped) return;
+    refreshing = true;
+    try {
+      footer = await renderFooter(buildCodexPayload(startedAt - 5e3));
+    } catch {
+      footer = [];
+    }
+    refreshing = false;
+    firstDone = true;
+    draw();
+  };
+  term.onData((data) => {
+    out.write(data);
+    if (data.includes(`${ESC2}[2J`) || data.includes(`${ESC2}c`) || data.includes(`${ESC2}[?1049`)) draw();
+  });
+  const wasRaw = process.stdin.isTTY ? process.stdin.isRaw : false;
+  if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  process.stdin.on("data", (d) => term.write(d.toString("utf8")));
+  process.stdin.resume();
+  out.on("resize", () => {
+    const { cols, rows } = size();
+    term.resize(cols, rows - reserved);
+    draw();
+  });
+  const timer = setInterval(refresh, REFRESH_MS);
+  void refresh();
+  return await new Promise((resolve3) => {
+    term.onExit(({ exitCode }) => {
+      stopped = true;
+      clearInterval(timer);
+      if (process.stdin.isTTY) process.stdin.setRawMode(wasRaw);
+      process.stdin.pause();
+      const { rows } = size();
+      let buf = `${ESC2}[r`;
+      for (let i = 0; i < reserved; i++) buf += `${ESC2}[${rows - reserved + 1 + i};1H${ESC2}[2K`;
+      out.write(buf + `${ESC2}[${rows - reserved + 1};1H${ESC2}[?25h`);
+      resolve3(exitCode);
+    });
+  });
+}
+var REFRESH_MS, MAX_ROWS, ESC2, stripAnsi;
+var init_codex_host = __esm({
+  "src/codex-host.ts"() {
+    "use strict";
+    init_codex_session();
+    init_loader();
+    REFRESH_MS = 2e3;
+    MAX_ROWS = 6;
+    ESC2 = "\x1B";
+    stripAnsi = (s) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07/g, "");
+  }
+});
+
 // node_modules/react/cjs/react.production.js
 var require_react_production = __commonJS({
   "node_modules/react/cjs/react.production.js"(exports) {
@@ -4028,11 +4373,11 @@ __export(base_exports, {
 });
 import process2 from "node:process";
 import os from "node:os";
-var ESC2, OSC, BEL, SEP, isTerminalApp, isWindows2, isTmux, cwdFunction, wrapOsc, cursorTo, cursorMove, cursorUp, cursorDown, cursorForward, cursorBackward, cursorLeft, cursorSavePosition, cursorRestorePosition, cursorGetPosition, cursorNextLine, cursorPrevLine, cursorHide, cursorShow, eraseLines, eraseEndLine, eraseStartLine, eraseLine, eraseDown, eraseUp, eraseScreen, scrollUp, scrollDown, clearScreen, clearViewport, isOldWindows, clearTerminal, enterAlternativeScreen, exitAlternativeScreen, beginSynchronizedOutput, endSynchronizedOutput, synchronizedOutput, beep, link, image, iTerm, ConEmu, setCwd;
+var ESC3, OSC, BEL, SEP, isTerminalApp, isWindows2, isTmux, cwdFunction, wrapOsc, cursorTo, cursorMove, cursorUp, cursorDown, cursorForward, cursorBackward, cursorLeft, cursorSavePosition, cursorRestorePosition, cursorGetPosition, cursorNextLine, cursorPrevLine, cursorHide, cursorShow, eraseLines, eraseEndLine, eraseStartLine, eraseLine, eraseDown, eraseUp, eraseScreen, scrollUp, scrollDown, clearScreen, clearViewport, isOldWindows, clearTerminal, enterAlternativeScreen, exitAlternativeScreen, beginSynchronizedOutput, endSynchronizedOutput, synchronizedOutput, beep, link, image, iTerm, ConEmu, setCwd;
 var init_base = __esm({
   "node_modules/ansi-escapes/base.js"() {
     init_environment();
-    ESC2 = "\x1B[";
+    ESC3 = "\x1B[";
     OSC = "\x1B]";
     BEL = "\x07";
     SEP = ";";
@@ -4053,9 +4398,9 @@ var init_base = __esm({
         throw new TypeError("The `x` argument is required");
       }
       if (typeof y !== "number") {
-        return ESC2 + (x + 1) + "G";
+        return ESC3 + (x + 1) + "G";
       }
-      return ESC2 + (y + 1) + SEP + (x + 1) + "H";
+      return ESC3 + (y + 1) + SEP + (x + 1) + "H";
     };
     cursorMove = (x, y) => {
       if (typeof x !== "number") {
@@ -4063,29 +4408,29 @@ var init_base = __esm({
       }
       let returnValue = "";
       if (x < 0) {
-        returnValue += ESC2 + -x + "D";
+        returnValue += ESC3 + -x + "D";
       } else if (x > 0) {
-        returnValue += ESC2 + x + "C";
+        returnValue += ESC3 + x + "C";
       }
       if (y < 0) {
-        returnValue += ESC2 + -y + "A";
+        returnValue += ESC3 + -y + "A";
       } else if (y > 0) {
-        returnValue += ESC2 + y + "B";
+        returnValue += ESC3 + y + "B";
       }
       return returnValue;
     };
-    cursorUp = (count = 1) => ESC2 + count + "A";
-    cursorDown = (count = 1) => ESC2 + count + "B";
-    cursorForward = (count = 1) => ESC2 + count + "C";
-    cursorBackward = (count = 1) => ESC2 + count + "D";
-    cursorLeft = ESC2 + "G";
-    cursorSavePosition = isTerminalApp ? "\x1B7" : ESC2 + "s";
-    cursorRestorePosition = isTerminalApp ? "\x1B8" : ESC2 + "u";
-    cursorGetPosition = ESC2 + "6n";
-    cursorNextLine = ESC2 + "E";
-    cursorPrevLine = ESC2 + "F";
-    cursorHide = ESC2 + "?25l";
-    cursorShow = ESC2 + "?25h";
+    cursorUp = (count = 1) => ESC3 + count + "A";
+    cursorDown = (count = 1) => ESC3 + count + "B";
+    cursorForward = (count = 1) => ESC3 + count + "C";
+    cursorBackward = (count = 1) => ESC3 + count + "D";
+    cursorLeft = ESC3 + "G";
+    cursorSavePosition = isTerminalApp ? "\x1B7" : ESC3 + "s";
+    cursorRestorePosition = isTerminalApp ? "\x1B8" : ESC3 + "u";
+    cursorGetPosition = ESC3 + "6n";
+    cursorNextLine = ESC3 + "E";
+    cursorPrevLine = ESC3 + "F";
+    cursorHide = ESC3 + "?25l";
+    cursorShow = ESC3 + "?25h";
     eraseLines = (count) => {
       let clear = "";
       for (let i = 0; i < count; i++) {
@@ -4096,16 +4441,16 @@ var init_base = __esm({
       }
       return clear;
     };
-    eraseEndLine = ESC2 + "K";
-    eraseStartLine = ESC2 + "1K";
-    eraseLine = ESC2 + "2K";
-    eraseDown = ESC2 + "J";
-    eraseUp = ESC2 + "1J";
-    eraseScreen = ESC2 + "2J";
-    scrollUp = ESC2 + "S";
-    scrollDown = ESC2 + "T";
+    eraseEndLine = ESC3 + "K";
+    eraseStartLine = ESC3 + "1K";
+    eraseLine = ESC3 + "2K";
+    eraseDown = ESC3 + "J";
+    eraseUp = ESC3 + "1J";
+    eraseScreen = ESC3 + "2J";
+    scrollUp = ESC3 + "S";
+    scrollDown = ESC3 + "T";
     clearScreen = "\x1Bc";
-    clearViewport = `${eraseScreen}${ESC2}H`;
+    clearViewport = `${eraseScreen}${ESC3}H`;
     isOldWindows = () => {
       if (isBrowser || !isWindows2) {
         return false;
@@ -4121,11 +4466,11 @@ var init_base = __esm({
       }
       return false;
     };
-    clearTerminal = isOldWindows() ? `${eraseScreen}${ESC2}0f` : `${eraseScreen}${ESC2}3J${ESC2}H`;
-    enterAlternativeScreen = ESC2 + "?1049h";
-    exitAlternativeScreen = ESC2 + "?1049l";
-    beginSynchronizedOutput = ESC2 + "?2026h";
-    endSynchronizedOutput = ESC2 + "?2026l";
+    clearTerminal = isOldWindows() ? `${eraseScreen}${ESC3}0f` : `${eraseScreen}${ESC3}3J${ESC3}H`;
+    enterAlternativeScreen = ESC3 + "?1049h";
+    exitAlternativeScreen = ESC3 + "?1049l";
+    beginSynchronizedOutput = ESC3 + "?2026h";
+    endSynchronizedOutput = ESC3 + "?2026l";
     synchronizedOutput = (text) => beginSynchronizedOutput + text + endSynchronizedOutput;
     beep = BEL;
     link = (text, url) => {
@@ -6088,7 +6433,7 @@ var init_ansi_regex = __esm({
 });
 
 // node_modules/strip-ansi/index.js
-function stripAnsi(string) {
+function stripAnsi2(string) {
   if (typeof string !== "string") {
     throw new TypeError(`Expected a \`string\`, got \`${typeof string}\``);
   }
@@ -6304,7 +6649,7 @@ function stringWidth(input, options = {}) {
   } = options;
   let string = input;
   if (!countAnsiEscapeCodes && (string.includes("\x1B") || string.includes("\x9B"))) {
-    string = stripAnsi(string);
+    string = stripAnsi2(string);
   }
   if (string.length === 0) {
     return 0;
@@ -33130,17 +33475,17 @@ var init_cli_truncate = __esm({
 });
 
 // node_modules/@alcalzone/ansi-tokenize/build/consts.js
-var BEL2, ESC3, BACKSLASH, CSI, OSC2, C1_ST, CC_BEL, CC_ESC, CC_BACKSLASH, CC_CSI, CC_OSC, CC_C1_ST, CC_0, CC_9, CC_SEMI, CC_M, ESCAPES3, linkCodePrefix, linkCodePrefixCharCodes, linkEndCode, linkEndCodeST, linkEndCodeC1ST;
+var BEL2, ESC4, BACKSLASH, CSI, OSC2, C1_ST, CC_BEL, CC_ESC, CC_BACKSLASH, CC_CSI, CC_OSC, CC_C1_ST, CC_0, CC_9, CC_SEMI, CC_M, ESCAPES3, linkCodePrefix, linkCodePrefixCharCodes, linkEndCode, linkEndCodeST, linkEndCodeC1ST;
 var init_consts = __esm({
   "node_modules/@alcalzone/ansi-tokenize/build/consts.js"() {
     BEL2 = "\x07";
-    ESC3 = "\x1B";
+    ESC4 = "\x1B";
     BACKSLASH = "\\";
     CSI = "[";
     OSC2 = "]";
     C1_ST = "\x9C";
     CC_BEL = BEL2.charCodeAt(0);
-    CC_ESC = ESC3.charCodeAt(0);
+    CC_ESC = ESC4.charCodeAt(0);
     CC_BACKSLASH = BACKSLASH.charCodeAt(0);
     CC_CSI = CSI.charCodeAt(0);
     CC_OSC = OSC2.charCodeAt(0);
@@ -33150,11 +33495,11 @@ var init_consts = __esm({
     CC_SEMI = ";".charCodeAt(0);
     CC_M = "m".charCodeAt(0);
     ESCAPES3 = /* @__PURE__ */ new Set([CC_ESC, 155]);
-    linkCodePrefix = `${ESC3}${OSC2}8;`;
+    linkCodePrefix = `${ESC4}${OSC2}8;`;
     linkCodePrefixCharCodes = linkCodePrefix.split("").map((char) => char.charCodeAt(0));
-    linkEndCode = `${ESC3}${OSC2}8;;${BEL2}`;
-    linkEndCodeST = `${ESC3}${OSC2}8;;${ESC3}${BACKSLASH}`;
-    linkEndCodeC1ST = `${ESC3}${OSC2}8;;${C1_ST}`;
+    linkEndCode = `${ESC4}${OSC2}8;;${BEL2}`;
+    linkEndCodeST = `${ESC4}${OSC2}8;;${ESC4}${BACKSLASH}`;
+    linkEndCodeC1ST = `${ESC4}${OSC2}8;;${C1_ST}`;
   }
 });
 
@@ -53871,7 +54216,7 @@ var init_Text = __esm({
 import * as fs2 from "node:fs";
 import { relative } from "node:path";
 import { cwd } from "node:process";
-import { fileURLToPath as fileURLToPath4 } from "node:url";
+import { fileURLToPath as fileURLToPath5 } from "node:url";
 function ErrorOverview({ error }) {
   const stack = error.stack?.split("\n").slice(error.message.split("\n").length);
   const origin = stack ? stackUtils.parseLine(stack[0]) : void 0;
@@ -53987,7 +54332,7 @@ var init_ErrorOverview = __esm({
     init_dist3();
     init_Box();
     init_Text();
-    cleanupPath = (path) => path?.startsWith("file://") ? relative(cwd(), fileURLToPath4(path)) : path;
+    cleanupPath = (path) => path?.startsWith("file://") ? relative(cwd(), fileURLToPath5(path)) : path;
     stackUtils = new import_stack_utils.default({
       cwd: cwd(),
       internals: import_stack_utils.default.nodeInternals()
@@ -56850,7 +57195,7 @@ var init_ColorMenu = __esm({
 });
 
 // src/tui/app.tsx
-function App2() {
+function App2({ provider = null }) {
   const { exit } = useApp();
   const [settings, setSettings] = (0, import_react42.useState)(createDefaultSettings);
   const [screen, setScreen] = (0, import_react42.useState)("main");
@@ -56859,12 +57204,12 @@ function App2() {
   const [hasChanges, setHasChanges] = (0, import_react42.useState)(false);
   const [flash, setFlash] = (0, import_react42.useState)(null);
   (0, import_react42.useEffect)(() => {
-    setSettings(loadSettings());
+    setSettings(loadSettingsFor(provider));
   }, []);
   use_input_default((input, key) => {
     if (key.ctrl && input === "s") {
       try {
-        saveSettings(settings);
+        saveSettingsFor(settings, provider);
         setHasChanges(false);
         setFlash("Saved!");
       } catch {
@@ -56903,7 +57248,7 @@ function App2() {
   };
   const handleSaveAndExit = () => {
     try {
-      saveSettings(settings);
+      saveSettingsFor(settings, provider);
       exit();
     } catch {
       setFlash("Save failed");
@@ -56975,12 +57320,16 @@ function App2() {
       }
     },
     displayMode: settings.minimalistMode ? "minimal" : "normal",
-    isPreview: true
+    isPreview: true,
+    provider: provider ?? void 0
   };
   const previewOutput = renderStatusLine(settings, previewCtx);
   return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(Box_default, { flexDirection: "column", padding: 1, children: [
     /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(Box_default, { marginBottom: 1, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(Text, { bold: true, color: "cyan", children: "Claude StatusLine Widgets" }),
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(Text, { bold: true, color: "cyan", children: [
+        "Claude StatusLine Widgets",
+        provider ? ` (${provider} layout)` : ""
+      ] }),
       /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(Text, { children: " " }),
       hasChanges && /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(Text, { color: "yellow", children: "[unsaved]" }),
       flash && /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(Text, { color: "green", children: [
@@ -57110,8 +57459,8 @@ var tui_exports = {};
 __export(tui_exports, {
   runTUI: () => runTUI
 });
-async function runTUI() {
-  const { waitUntilExit } = render_default(/* @__PURE__ */ (0, import_jsx_runtime8.jsx)(App2, {}));
+async function runTUI(provider = null) {
+  const { waitUntilExit } = render_default(/* @__PURE__ */ (0, import_jsx_runtime8.jsx)(App2, { provider }));
   await waitUntilExit();
 }
 var import_jsx_runtime8;
@@ -57125,9 +57474,9 @@ var init_tui = __esm({
 });
 
 // src/index.ts
-import { readFileSync as readFileSync9, writeFileSync as writeFileSync5 } from "fs";
-import { join as join8 } from "path";
-import { homedir as homedir7 } from "os";
+import { readFileSync as readFileSync10, writeFileSync as writeFileSync5 } from "fs";
+import { join as join10 } from "path";
+import { homedir as homedir9 } from "os";
 
 // src/cache.ts
 import { fstatSync, openSync, readSync, closeSync } from "fs";
@@ -58299,6 +58648,71 @@ function buildRuntimeData(payload, usageData) {
   };
 }
 
+// src/provider.ts
+init_schema();
+function isRecord2(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function num(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+function detectProvider(payload, argv = process.argv, env3 = process.env) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const value = arg === "--provider" ? argv[i + 1] : arg.startsWith("--provider=") ? arg.slice(11) : void 0;
+    if (isProvider(value)) return value;
+  }
+  if (isProvider(env3.CCFOOTER_PROVIDER)) return env3.CCFOOTER_PROVIDER;
+  if (isRecord2(payload) && "schema_version" in payload && ("rate_limits" in payload || "runtime" in payload)) {
+    return "codex";
+  }
+  return "claude";
+}
+function toResetIso(value) {
+  const n = num(value);
+  if (n !== null) return new Date(n < 1e12 ? n * 1e3 : n).toISOString();
+  return typeof value === "string" && !Number.isNaN(Date.parse(value)) ? value : null;
+}
+function toRateLimit(window2) {
+  const resets = window2.resets_at ?? window2.reset_at ?? window2.resets_at_unix;
+  return {
+    utilization: num(window2.used_percentage) ?? num(window2.used_percent),
+    resets_at: toResetIso(resets)
+  };
+}
+function codexUsage(payload) {
+  const usage = {};
+  const limits = payload.rate_limits;
+  const groups = isRecord2(limits) ? "primary" in limits || "secondary" in limits ? [limits] : Object.values(limits) : Array.isArray(limits) ? limits : [];
+  for (const group of groups) {
+    if (!isRecord2(group)) continue;
+    for (const window2 of [group.primary, group.secondary]) {
+      if (!isRecord2(window2)) continue;
+      const minutes = num(window2.window_minutes);
+      if (minutes === null) continue;
+      if (minutes >= 285 && minutes <= 315 && !usage.five_hour) usage.five_hour = toRateLimit(window2);
+      else if (minutes >= 9576 && minutes <= 10584 && !usage.seven_day) usage.seven_day = toRateLimit(window2);
+    }
+  }
+  return usage;
+}
+function normalizeCodexPayload(raw) {
+  const payload = { ...raw };
+  const effort = raw.effort;
+  if (isRecord2(effort)) {
+    payload.effort = typeof effort.level === "string" ? effort.level : void 0;
+  }
+  const micros = isRecord2(raw.cost) ? num(raw.cost.estimated_thread_cost_usd_micros) : null;
+  const existing = isRecord2(raw.cost) ? num(raw.cost.total_cost_usd) : null;
+  const cost = existing ?? (micros !== null && micros > 0 ? micros / 1e6 : null);
+  payload.cost = cost !== null ? { total_cost_usd: cost } : void 0;
+  if (!payload.session_id && typeof raw.thread_id === "string") payload.session_id = raw.thread_id;
+  return { payload, usage: codexUsage(raw) };
+}
+
+// src/index.ts
+init_schema();
+
 // src/self-clean.ts
 import { readFileSync as readFileSync7 } from "fs";
 import { join as join7 } from "path";
@@ -58323,11 +58737,11 @@ function shouldStripStatusLine(mode, pluginEnabled) {
 var PLUGIN_KEY = "cache-ttl-statusline@claude-statusline-widgets";
 function removeStatusLineIfMigrated() {
   try {
-    const claudeDir = process.env.CLAUDE_CONFIG_DIR ?? join8(homedir7(), ".claude");
-    const settingsPath = join8(claudeDir, "settings.json");
+    const claudeDir = process.env.CLAUDE_CONFIG_DIR ?? join10(homedir9(), ".claude");
+    const settingsPath = join10(claudeDir, "settings.json");
     let settings;
     try {
-      settings = JSON.parse(readFileSync9(settingsPath, "utf-8"));
+      settings = JSON.parse(readFileSync10(settingsPath, "utf-8"));
     } catch {
       return false;
     }
@@ -58351,6 +58765,40 @@ function readStdin() {
     setTimeout(() => resolve3(Buffer.concat(chunks).toString("utf-8")), 1e3);
   });
 }
+function buildClaudeContext(payload, settings) {
+  triggerBackgroundFetch();
+  triggerHeadroomFetch();
+  triggerSessionTracking();
+  const cacheRead = payload.context_window?.current_usage?.cache_read_input_tokens ?? 0;
+  const usageCache = readUsageCache();
+  const headroomCache = isHeadroomActive() ? readHeadroomCache() : null;
+  return {
+    provider: "claude",
+    payload,
+    cacheTTL: getCacheTTL(payload.transcript_path, cacheRead),
+    cacheStats: getCacheSessionStats(payload.transcript_path),
+    usageData: usageCache?.data ?? null,
+    headroomStats: headroomCache?.data ?? null,
+    runtime: buildRuntimeData(payload, usageCache?.data ?? null),
+    displayMode: settings.minimalistMode ? "minimal" : "normal"
+  };
+}
+function buildCodexContext(raw, settings) {
+  const { payload, usage } = normalizeCodexPayload(raw);
+  const usageData = usage.five_hour || usage.seven_day ? usage : null;
+  const headroomCache = isHeadroomActive() ? readHeadroomCache() : null;
+  triggerHeadroomFetch();
+  return {
+    provider: "codex",
+    payload,
+    cacheTTL: getCacheTTL(void 0, 0),
+    cacheStats: getCacheSessionStats(void 0),
+    usageData,
+    headroomStats: headroomCache?.data ?? null,
+    runtime: buildRuntimeData(payload, usageData),
+    displayMode: settings.minimalistMode ? "minimal" : "normal"
+  };
+}
 async function main() {
   if (process.argv.includes("--fetch-usage")) {
     await fetchAndCacheUsage();
@@ -58364,10 +58812,20 @@ async function main() {
     await performSessionTracking();
     return;
   }
+  const runIdx = process.argv.indexOf("--codex-run");
+  if (runIdx >= 0) {
+    const sep2 = process.argv.indexOf("--", runIdx);
+    const { runCodexHost: runCodexHost2 } = await Promise.resolve().then(() => (init_codex_host(), codex_host_exports));
+    process.exitCode = await runCodexHost2(sep2 >= 0 ? process.argv.slice(sep2 + 1) : []);
+    return;
+  }
   await loadExtensions();
   if (process.stdin.isTTY) {
     const { runTUI: runTUI2 } = await init_tui().then(() => tui_exports);
-    await runTUI2();
+    const flag = process.argv.findIndex((a) => a === "--provider" || a.startsWith("--provider="));
+    const flagValue = flag < 0 ? void 0 : process.argv[flag].includes("=") ? process.argv[flag].slice(11) : process.argv[flag + 1];
+    const scope = isProvider(flagValue) ? flagValue : null;
+    await runTUI2(scope);
     return;
   }
   const input = await readStdin();
@@ -58382,28 +58840,13 @@ async function main() {
     process.stdout.write("\n");
     return;
   }
-  if (removeStatusLineIfMigrated()) {
+  const provider = detectProvider(payload);
+  if (provider === "claude" && removeStatusLineIfMigrated()) {
     process.stdout.write("\n");
     return;
   }
-  triggerBackgroundFetch();
-  triggerHeadroomFetch();
-  triggerSessionTracking();
-  const cacheRead = payload.context_window?.current_usage?.cache_read_input_tokens ?? 0;
-  const cacheTTL = getCacheTTL(payload.transcript_path, cacheRead);
-  const cacheStats = getCacheSessionStats(payload.transcript_path);
-  const usageCache = readUsageCache();
-  const headroomCache = isHeadroomActive() ? readHeadroomCache() : null;
-  const settings = loadSettings();
-  const context = {
-    payload,
-    cacheTTL,
-    cacheStats,
-    usageData: usageCache?.data ?? null,
-    headroomStats: headroomCache?.data ?? null,
-    runtime: buildRuntimeData(payload, usageCache?.data ?? null),
-    displayMode: settings.minimalistMode ? "minimal" : "normal"
-  };
+  const settings = resolveSettings(loadSettings(), provider);
+  const context = provider === "codex" ? buildCodexContext(payload, settings) : buildClaudeContext(payload, settings);
   const output = renderStatusLine(settings, context);
   process.stdout.write(output + "\n\n");
 }
